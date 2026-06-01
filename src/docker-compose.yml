@@ -1,0 +1,157 @@
+services:
+
+  # ── Zookeeper ────────────────────────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    container_name: mcpro-zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_SYNC_LIMIT: 2
+      ZOOKEEPER_4LW_COMMANDS_WHITELIST: "ruok,srvr,stat,mntr"
+    ports:
+      - "2181:2181"
+    networks:
+      - mcpro-network
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-logs:/var/lib/zookeeper/log
+    healthcheck:
+      test: ["CMD", "cub", "zk-ready", "localhost:2181", "30"]
+      interval: 10s
+      timeout: 15s
+      retries: 15
+      start_period: 20s
+
+  # ── Kafka broker ─────────────────────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: mcpro-kafka
+    restart: unless-stopped
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"   # external (host / app)
+      - "9093:9093"   # internal (container-to-container)
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+
+      # Two listeners:
+      #   EXTERNAL → used by the .NET app running on the host (localhost:9092)
+      #   INTERNAL → used by other containers in the same Docker network (kafka:9093)
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9093,EXTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9093,EXTERNAL://localhost:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+
+      # Single-node defaults
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1
+      KAFKA_MIN_INSYNC_REPLICAS: 1
+
+      # Match MessageMaxBytes from appsettings (20 MB)
+      KAFKA_MESSAGE_MAX_BYTES: 20971520
+      KAFKA_REPLICA_FETCH_MAX_BYTES: 20971520
+      KAFKA_MAX_REQUEST_SIZE: 20971520
+
+      # Auto-create topics used by the app
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+      # Retention: 7 days / 1 GB per partition
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_SEGMENT_BYTES: 1073741824
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 300000
+
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9093"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 30s
+    networks:
+      - mcpro-network
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+
+  # ── Kafka topic initialiser (runs once, then exits) ──────────────────────────
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: mcpro-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - mcpro-network
+    entrypoint: ["/bin/bash", "-c"]
+    command: "echo 'Creating Kafka topics...' && kafka-topics --bootstrap-server kafka:9093 --create --if-not-exists --topic MCPro-migration-batches --partitions 3 --replication-factor 1 --config retention.ms=604800000 --config max.message.bytes=20971520 && kafka-topics --bootstrap-server kafka:9093 --create --if-not-exists --topic MCPro-migration-jobs --partitions 3 --replication-factor 1 --config retention.ms=604800000 --config max.message.bytes=20971520 && echo 'Topics created:' && kafka-topics --bootstrap-server kafka:9093 --list"
+    restart: "no"
+
+  # ── Kafka UI ─────────────────────────────────────────────────────────────────
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: mcpro-kafka-ui
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8081:8080"
+    environment:
+      # Cluster connection — use the internal listener (container network)
+      KAFKA_CLUSTERS_0_NAME: MCPro-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9093
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+
+      # UI behaviour
+      KAFKA_CLUSTERS_0_READONLY: "false"
+      DYNAMIC_CONFIG_ENABLED: "true"
+      AUTH_TYPE: "DISABLED"
+
+      # Show consumer group lag
+      KAFKA_CLUSTERS_0_METRICS_PORT: 9093
+    networks:
+      - mcpro-network
+
+  # ── MySQL (local dev only — for running without RDS) ─────────────────────────
+  mysql:
+    image: mysql:8.0
+    container_name: mcpro-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: datahub
+      MYSQL_USER: mcpro
+      MYSQL_PASSWORD: mcpro@123
+      TZ: UTC
+    ports:
+      - "3307:3306"   # 3306 is taken by local Windows MySQL service
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+      --default-time-zone=+00:00
+      --max_allowed_packet=64M
+    networks:
+      - mcpro-network
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "mcpro", "-pmcpro@123"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+networks:
+  mcpro-network:
+    driver: bridge
+
+volumes:
+  zookeeper-data:
+  zookeeper-logs:
+  kafka-data:
+  mysql-data:

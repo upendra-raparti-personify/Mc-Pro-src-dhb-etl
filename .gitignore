@@ -1,0 +1,34 @@
+
+# Ignore build and IDE folders
+bin/
+obj/
+.vs/
+
+# Ignore user-specific and IDE files
+*.user
+*.suo
+*.cache
+*.swp
+*~
+*.userprefs
+*.DotSettings.user
+.idea/
+
+# Ignore logs
+logs/
+*.log
+
+# OS-specific files
+.DS_Store
+Thumbs.db
+
+# Secrets
+secrets.json
+*.env
+/.claude/settings.local.json
+/BUG_ROOT_CAUSE_CONFIRMED.md
+/CLIENT_MIGRATION_BUG_ANALYSIS.md
+/FIX_SUMMARY.md
+/docs/PersonDeduplication_FlowDiagram.html
+
+/ARCHITECTURE_DIAGRAMS.md
