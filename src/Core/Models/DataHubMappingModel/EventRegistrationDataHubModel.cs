@@ -77,6 +77,15 @@ public class EventRegistrationDataHubModel : CommonModel
 
     [JsonPropertyName("AdditionalDetails")]
     public Dictionary<string, JsonElement>? AdditionalDetails { get; set; }
+
+    [JsonPropertyName("SessionDetails")]
+    public List<EventRegistrationSessionDetail>? SessionDetails { get; set; }
+}
+
+public class EventRegistrationSessionDetail
+{
+    [JsonPropertyName("SeatCount")]
+    public int? SeatCount { get; set; }
 }
 
 public class EventRegistrationDates
@@ -191,6 +200,7 @@ public class EventRegistrationDataHubModelConverter : JsonConverter<EventRegistr
         string? manageUrl = null;
         List<EventRegistrationGuestDetail>? guestDetails = null;
         Dictionary<string, JsonElement>? additionalDetails = null;
+        List<EventRegistrationSessionDetail>? sessionDetails = null;
 
         var eventIdEl = DataHubConverterHelpers.TryGet(fields, "eventId", "EventId");
         if (eventIdEl.HasValue && eventIdEl.Value.ValueKind == JsonValueKind.String &&
@@ -289,6 +299,10 @@ public class EventRegistrationDataHubModelConverter : JsonConverter<EventRegistr
         if (addlEl.HasValue && addlEl.Value.ValueKind == JsonValueKind.Object)
             additionalDetails = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(addlEl.Value.GetRawText(), InnerOptions);
 
+        var sessionEl = DataHubConverterHelpers.TryGet(fields, "sessionDetails", "SessionDetails");
+        if (sessionEl.HasValue && sessionEl.Value.ValueKind == JsonValueKind.Array)
+            sessionDetails = JsonSerializer.Deserialize<List<EventRegistrationSessionDetail>>(sessionEl.Value.GetRawText(), InnerOptions);
+
         return new EventRegistrationDataHubModel
         {
             ExternalId = externalId,
@@ -314,7 +328,8 @@ public class EventRegistrationDataHubModelConverter : JsonConverter<EventRegistr
             Discount = discount,
             ManageUrl = manageUrl,
             GuestDetails = guestDetails,
-            AdditionalDetails = additionalDetails
+            AdditionalDetails = additionalDetails,
+            SessionDetails = sessionDetails
         };
     }
 
@@ -358,6 +373,8 @@ public class EventRegistrationDataHubModelConverter : JsonConverter<EventRegistr
         JsonSerializer.Serialize(writer, value.GuestDetails, InnerOptions);
         writer.WritePropertyName("AdditionalDetails");
         JsonSerializer.Serialize(writer, value.AdditionalDetails, InnerOptions);
+        writer.WritePropertyName("SessionDetails");
+        JsonSerializer.Serialize(writer, value.SessionDetails, InnerOptions);
         writer.WriteEndObject();
     }
 }
