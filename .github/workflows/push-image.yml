@@ -1,0 +1,110 @@
+name: Docker Build and Publish to ECR with Semantic Versioning
+
+on:
+  push:
+    branches:
+      - 'release/**'
+    tags:
+      - '*'
+  pull_request:
+    types:
+      - closed
+
+jobs:
+  docker-build-push:
+    if: |
+      (github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/'))) ||
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true && startsWith(github.event.pull_request.base.ref, 'release/'))
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      image_tags: ${{ steps.dhbhistorypub-meta.outputs.tags }}
+      final_tag: ${{ steps.determine-tag.outputs.final_tag }}
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        audience: sts.amazonaws.com
+        aws-region: us-east-1
+        role-to-assume: arn:aws:iam::376267276199:role/net-ams-github-oidc-prd
+
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v2
+
+    - name: Get short SHA
+      id: short-sha
+      run: echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+    - name: Determine tag to use
+      id: determine-tag
+      run: |
+        if [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
+          tag=$(echo $GITHUB_REF | cut -d/ -f3)
+        elif [[ "${{ github.ref }}" =~ refs/heads/release/ ]]; then
+          # Extract version from release branch name (e.g., release/v0.0.1 -> v0.0.1)
+          tag=$(echo ${{ github.ref }} | sed 's|refs/heads/release/||')
+        elif [[ "${{ github.event.pull_request.base.ref }}" =~ release/ ]]; then
+          # Extract version from PR target release branch
+          tag=$(echo ${{ github.event.pull_request.base.ref }} | sed 's|release/||')
+        else
+          tag="${{ steps.short-sha.outputs.sha_short }}"
+        fi
+        echo "final_tag=$tag" >> $GITHUB_OUTPUT
+        echo "Using tag: $tag"
+
+    - name: Set dhbhistorypub image tag
+      id: dhbhistorypub-meta
+      uses: docker/metadata-action@v5
+      with:
+        images: |
+          ${{ steps.login-ecr.outputs.registry }}/dhbhistorypub
+        tags: |
+          type=raw,value=${{ steps.determine-tag.outputs.final_tag }}
+          type=raw,value=latest
+
+    - name: Build and Push dhbhistorypub Docker image
+      id: docker-push
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: ./src/Dockerfile
+        platforms: linux/amd64
+        push: true
+        tags: ${{ steps.dhbhistorypub-meta.outputs.tags }}
+
+  create-git-tag:
+    needs: [docker-build-push]
+    if: needs.docker-build-push.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        token: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Create and push git tag
+      run: |
+        new_version="${{ needs.docker-build-push.outputs.final_tag }}"
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git tag -a "$new_version" -m "Release $new_version - Auto-generated"
+        git push origin "$new_version"
+        echo "Pushed tag: $new_version"
+
+    - name: Output summary
+      run: |
+        echo "## Git Tag Summary" >> $GITHUB_STEP_SUMMARY
+        echo "- Tag: ${{ needs.docker-build-push.outputs.final_tag }}" >> $GITHUB_STEP_SUMMARY
+        echo "- Image Tags: ${{ needs.docker-build-push.outputs.image_tags }}" >> $GITHUB_STEP_SUMMARY

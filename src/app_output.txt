@@ -1,0 +1,82 @@
+Using launch settings from C:\Git\MomentiveIQ\ETL\McPro\Code\src\Properties\launchSettings.json...
+Building...
+info: MCProHistoryMigration.Infrastructure.Database.DatabaseInitializer[0]
+      Starting database schema initialization...
+info: MCProHistoryMigration.Infrastructure.Database.DatabaseInitializer[0]
+      Schema script executed: migration_schema.sql
+info: MCProHistoryMigration.Infrastructure.Database.DatabaseInitializer[0]
+      Schema script executed: bulk_migration_schema.sql
+info: MCProHistoryMigration.Infrastructure.Database.DatabaseInitializer[0]
+      Database schema initialised successfully
+info: MCProHistoryMigration[0]
+      ? Database schema initialization completed successfully
+info: MCProHistoryMigration[0]
+      MCPro History Migration API starting...
+info: MCProHistoryMigration[0]
+      Environment: Development
+info: MCProHistoryMigration.Infrastructure.DependencyInjection.MigrationJobConsumerBackgroundService[0]
+      Migration Job Consumer Background Service starting
+info: MCProHistoryMigration.Infrastructure.DependencyInjection.ConsumerBackgroundService[0]
+      Consumer background service starting
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.PersonDeduplicationBackgroundService[0]
+      Person deduplication background service starting with interval: 60 minutes
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.OrderBackgroundService[0]
+      Order background service is disabled by configuration
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.PaymentBackfillBackgroundService[0]
+      Payment backfill background service is disabled by configuration
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.MigrationPhaseCoordinatorService[0]
+      MigrationPhaseCoordinatorService started. CheckInterval=1 min
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.StuckJobRecoveryService[0]
+      StuckJobRecoveryService started. Threshold=20min, CheckInterval=10min
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.StuckBatchRecoveryService[0]
+      StuckBatchRecoveryService started. Threshold=10min, CheckInterval=5min
+info: Microsoft.Hosting.Lifetime[14]
+      Now listening on: http://localhost:5000
+info: Microsoft.Hosting.Lifetime[0]
+      Application started. Press Ctrl+C to shut down.
+info: Microsoft.Hosting.Lifetime[0]
+      Hosting environment: Development
+info: Microsoft.Hosting.Lifetime[0]
+      Content root path: C:\Git\MomentiveIQ\ETL\McPro\Code\src
+info: MCProHistoryMigration.Infrastructure.DependencyInjection.ConsumerBackgroundService[0]
+      Starting consumer orchestrator
+info: MCProHistoryMigration.EntityEnrichment.Orchestration.ConsumerOrchestrator[0]
+      Starting consumer orchestrator
+info: MCProHistoryMigration.Extraction.Consumer.MigrationJobConsumer[0]
+      MigrationJobConsumer initialized for topic: MCPro-migration-jobs, group: MCPro-migration-jobs-consumer-group, concurrency: 10
+info: MCProHistoryMigration.Infrastructure.DependencyInjection.MigrationJobConsumerBackgroundService[0]
+      Starting migration job consumer
+info: MCProHistoryMigration.EntityEnrichment.Consumer.EntityMessageConsumer[0]
+      Started consuming from topic: MCPro-migration-batches with concurrent batch limit=3
+info: MCProHistoryMigration.Extraction.Consumer.MigrationJobConsumer[0]
+      Starting migration job consumer
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.TransactionDataBackgroundService[0]
+      Starting transaction data processing
+info: MCProHistoryMigration.Extraction.Consumer.MigrationJobConsumer[0]
+      Partitions assigned: MCPro-migration-jobs[[0]], MCPro-migration-jobs[[1]], MCPro-migration-jobs[[2]]
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.PersonDeduplicationBackgroundService[0]
+      Starting person deduplication process
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.TransactionDataBackgroundService[0]
+      Transaction data processing completed.
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.PersonDeduplicationBackgroundService[0]
+      No person records found with null DataHubId
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.PersonDeduplicationBackgroundService[0]
+      Person deduplication completed. Next run in 60 minutes
+info: MCProHistoryMigration.Extraction.Publisher.MigrationJobPublisher[0]
+      MigrationJobPublisher initialized for topic: MCPro-migration-jobs
+warn: Microsoft.EntityFrameworkCore.Model.Validation[10620]
+      The property 'BulkMigrationRun.ClientIds' is a collection or enumeration type with a value converter but with no value comparer. Set a value comparer to ensure the collection/enumeration elements are compared correctly.
+warn: Microsoft.EntityFrameworkCore.Model.Validation[10620]
+      The property 'Migration_Jobs.Entities' is a collection or enumeration type with a value converter but with no value comparer. Set a value comparer to ensure the collection/enumeration elements are compared correctly.
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.TransactionDataBackgroundService[0]
+      Starting transaction data processing
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.TransactionDataBackgroundService[0]
+      Transaction data processing completed.
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.TransactionDataBackgroundService[0]
+      Starting transaction data processing
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.TransactionDataBackgroundService[0]
+      Transaction data processing completed.
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.TransactionDataBackgroundService[0]
+      Starting transaction data processing
+info: MCProHistoryMigration.Infrastructure.BackgroundServices.TransactionDataBackgroundService[0]
+      Transaction data processing completed.

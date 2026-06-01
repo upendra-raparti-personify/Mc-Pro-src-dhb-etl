@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git stash *)",
+      "Bash(Select-String \"YM\" -CaseSensitive)",
+      "Bash(Remove-Item \"c:\\\\MDP\\\\MCPro\\\\ETL\\\\src\\\\API\\\\Controllers\\\\SampleDataController.cs\" -Force)",
+      "Bash(dotnet add *)",
+      "Bash(dotnet remove *)",
+      "Bash(powershell -Command ' *)",
+      "Bash(powershell -Command \"\\(Get-Content 'Infrastructure\\\\Repositories\\\\EntityMappingRepository.cs' -Raw\\) -replace 'MyMySqlConnection', 'MySqlConnection' | Set-Content 'Infrastructure\\\\Repositories\\\\EntityMappingRepository.cs' -NoNewline\")",
+      "Bash(powershell -Command \"\\(Get-Content 'Infrastructure\\\\Services\\\\ClientMigrationService.cs' -Raw\\) -replace '\\\\bSqlException\\\\b', 'MySqlException' | Set-Content 'Infrastructure\\\\Services\\\\ClientMigrationService.cs' -NoNewline\")",
+      "Bash(dotnet run *)",
+      "Bash(echo \"PID=$!\")",
+      "Bash(curl -s -k -X POST https://localhost:5001/api/v1/migrations/initiate -H 'accept: text/plain' -H 'X-API-Key: Vp7GxR2wS8zKfL1bT3nJmQ6yU4aE9hC0' -H 'Content-Type: application/json' -d '{ *)"
+    ],
+    "additionalDirectories": [
+      "c:\\MDP\\MCPro\\ETL\\src\\API\\Controllers"
+    ]
+  }
+}

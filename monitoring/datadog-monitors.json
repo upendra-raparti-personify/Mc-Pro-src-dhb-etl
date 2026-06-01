@@ -1,0 +1,64 @@
+[
+  {
+    "name": "dhbhistorypub - Stuck Job Recovery Rate Too High",
+    "type": "metric alert",
+    "query": "sum(last_10m):sum:migration.stuck_job.recovered{service:dhbhistorypub}.as_count() > 10",
+    "message": "More than 10 stuck migration jobs were recovered in the past 10 minutes.\n\nThis indicates extraction hangs are systemic — likely a hung SQL query, DataHub timeout, or pod crash loop holding SemaphoreSlim slots indefinitely.\n\n**Immediate actions:**\n- Check MigrationJobProcessor logs for 'extraction timed out' or unhandled exceptions\n- Verify DataHub API response times (datahub.request.duration)\n- Check DB connection pool health\n- Consider reducing ExtractionTimeoutMinutes if jobs are hanging near the limit\n\nAlerts @oncall-datahub",
+    "tags": ["service:dhbhistorypub", "team:datahub", "severity:high"],
+    "options": {
+      "thresholds": {
+        "critical": 10,
+        "warning": 5
+      },
+      "notify_no_data": false,
+      "evaluation_delay": 60,
+      "new_host_delay": 300,
+      "include_tags": true,
+      "notify_audit": false,
+      "require_full_window": false,
+      "timeout_h": 1
+    },
+    "priority": 2
+  },
+  {
+    "name": "dhbhistorypub - Kafka Consumer Lag Too High",
+    "type": "metric alert",
+    "query": "max(last_5m):max:kafka.consumer.lag{service:dhbhistorypub} by {topic,partition} > 1000",
+    "message": "Kafka consumer lag for {{topic.name}} partition {{partition.name}} has exceeded 1000 messages and has been sustained for 5+ minutes.\n\nThis means the enrichment consumer is falling behind — new extraction batches are queuing faster than they are being processed.\n\n**Immediate actions:**\n- Check ConsumerOrchestrator throughput and DataHub push latency\n- Look for large client batches stalling the consumer loop\n- Check if SemaphoreSlim concurrency limit is hit (MaxConcurrency setting)\n- Consider scaling up consumer pods or increasing MaxConcurrency\n\nAlerts @oncall-datahub",
+    "tags": ["service:dhbhistorypub", "team:datahub", "severity:high"],
+    "options": {
+      "thresholds": {
+        "critical": 1000,
+        "warning": 500
+      },
+      "notify_no_data": false,
+      "evaluation_delay": 60,
+      "new_host_delay": 300,
+      "include_tags": true,
+      "notify_audit": false,
+      "require_full_window": true,
+      "timeout_h": 1
+    },
+    "priority": 2
+  },
+  {
+    "name": "dhbhistorypub - Database Connection Pool Exhausted",
+    "type": "metric alert",
+    "query": "sum(last_5m):sum:migration.connection_pool.exhausted{service:dhbhistorypub}.as_count() > 0",
+    "message": "One or more database connection pool exhaustion events were detected in the past 5 minutes.\n\nPool exhaustion stalls ALL database operations until a connection is returned. Under high concurrency (MaxConcurrency > 10) the pool can be starved if queries run long.\n\n**Immediate actions:**\n- Check active SQL queries for long-running transactions\n- Verify MaxConcurrency vs. DB connection pool max size alignment\n- Look for connection leaks — scoped DbContext not disposed\n- Consider increasing the pool max size in the connection string (Max Pool Size=...)\n\n**Pool exhaustion hook:**\nThis metric is emitted by the SqlClient/Npgsql event source listener registered in ServiceCollectionExtensions. If you are not seeing events, verify the listener is registered.\n\nAlerts @oncall-datahub",
+    "tags": ["service:dhbhistorypub", "team:datahub", "severity:critical"],
+    "options": {
+      "thresholds": {
+        "critical": 0
+      },
+      "notify_no_data": false,
+      "evaluation_delay": 30,
+      "new_host_delay": 300,
+      "include_tags": true,
+      "notify_audit": false,
+      "require_full_window": false,
+      "timeout_h": 1
+    },
+    "priority": 1
+  }
+]
