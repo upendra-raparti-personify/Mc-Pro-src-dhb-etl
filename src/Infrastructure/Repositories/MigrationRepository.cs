@@ -1,4 +1,5 @@
 ﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Options;
 using MCProHistoryMigration.Core.Interfaces.Repositories;
 using MCProHistoryMigration.Core.Models;
@@ -250,21 +251,38 @@ public class MigrationRepository(
 
     public async Task UpdateMigrationStatistics(Guid migrationId, int successCount, int failureCount, int totalRecords = 0, CancellationToken cancellationToken = default)
     {
-        var job = await GetMigrationJobAsync(migrationId, cancellationToken);
-        if (job != null)
+        if (totalRecords != 0)
         {
-            if (totalRecords != 0)
+            // Setting total records: full read-modify-write is acceptable here because
+            // this path is called once per entity type at the start of extraction, not
+            // on the hot per-batch path.
+            var job = await GetMigrationJobAsync(migrationId, cancellationToken);
+            if (job != null)
             {
                 job.TotalRecords = totalRecords;
+                await UpdateMigrationJobAsync(job, cancellationToken);
             }
-            else
-            {
-                job.ProcessedCount += successCount + failureCount;
-                job.SuccessCount += successCount;
-                job.FailedCount += failureCount;
-            }
-            await UpdateMigrationJobAsync(job, cancellationToken);
+            return;
         }
+
+        // Hot path: 12 pods × 3 concurrent batches = 36 concurrent callers on the same row.
+        // The previous SELECT+UPDATE pattern caused lost updates — two threads read value=10,
+        // both add 5, one write wins: net result is 15 not 20.
+        // A single atomic UPDATE eliminates the read and the row-lock race entirely.
+        var rows = await context.Database.ExecuteSqlRawAsync(
+            """
+            UPDATE migration_jobs
+            SET processed_count = processed_count + {0},
+                success_count   = success_count   + {1},
+                failed_count    = failed_count    + {2},
+                updated_at      = UTC_TIMESTAMP()
+            WHERE migration_id  = {3}
+            """,
+            [successCount + failureCount, successCount, failureCount, migrationId],
+            cancellationToken);
+
+        if (rows == 0)
+            logger.LogWarning("UpdateMigrationStatistics: no rows updated for migrationId {MigrationId}", migrationId);
     }
     #endregion
 

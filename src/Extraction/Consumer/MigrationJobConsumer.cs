@@ -5,6 +5,7 @@ using System.Text.Json;
 using MCProHistoryMigration.Core.Interfaces;
 using MCProHistoryMigration.Core.Models.Domain;
 using MCProHistoryMigration.Infrastructure.Configuration;
+using MCProHistoryMigration.Infrastructure.Kafka;
 
 namespace MCProHistoryMigration.Extraction.Consumer;
 
@@ -22,32 +23,29 @@ public class MigrationJobConsumer : IMigrationJobConsumer, IDisposable
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly SemaphoreSlim _processingThrottle;
     private readonly KafkaOptions _kafkaOptions;
+    private readonly KafkaTopologyOptions _topology;
     private readonly ILogger<MigrationJobConsumer> _logger;
     private readonly IDataDogMetrics _metrics;
 
     public MigrationJobConsumer(
         IOptions<KafkaOptions> kafkaOptions,
+        IOptions<KafkaTopologyOptions> topology,
         IServiceScopeFactory scopeFactory,
         IOptions<MigrationOptions> migrationOptions,
         ILogger<MigrationJobConsumer> logger,
         IDataDogMetrics metrics)
     {
         _kafkaOptions = kafkaOptions.Value;
+        _topology = topology.Value;
         _scopeFactory = scopeFactory;
         _processingThrottle = new SemaphoreSlim(migrationOptions.Value.MaxConcurrency);
         _logger = logger;
         _metrics = metrics;
 
-        var config = new ConsumerConfig
-        {
-            BootstrapServers = _kafkaOptions.BootstrapServers,
-            GroupId = _kafkaOptions.MigrationJobsConsumerGroupId,
-            AutoOffsetReset = Enum.Parse<AutoOffsetReset>(_kafkaOptions.AutoOffsetReset, true),
-            EnableAutoCommit = _kafkaOptions.EnableAutoCommit,
-            EnableAutoOffsetStore = false,
-            MaxPollIntervalMs = 300000,
-            SessionTimeoutMs = 45000
-        };
+        // Use KafkaConfigFactory so SASL/SSL, CooperativeSticky, and all tuning settings
+        // are applied consistently — previously this consumer hardcoded Range assignor
+        // and MaxPollIntervalMs=300s independently of KafkaTopologyOptions.
+        var config = KafkaConfigFactory.CreateJobsConsumerConfig(_topology);
 
         _consumer = new ConsumerBuilder<string, string>(config)
             .SetErrorHandler((_, error) =>
@@ -57,13 +55,18 @@ public class MigrationJobConsumer : IMigrationJobConsumer, IDisposable
             })
             .SetPartitionsAssignedHandler((c, partitions) =>
             {
-                _logger.LogInformation("Partitions assigned: {Partitions}",
-                    string.Join(", ", partitions.Select(p => $"{p.Topic}[{p.Partition}]")));
+                _logger.LogInformation("CooperativeSticky — job partitions assigned: [{Partitions}]",
+                    string.Join(", ", partitions.Select(p => p.Partition.Value)));
             })
             .SetPartitionsRevokedHandler((c, partitions) =>
             {
-                _logger.LogInformation("Partitions revoked: {Partitions}",
-                    string.Join(", ", partitions.Select(p => $"{p.Topic}[{p.Partition}]")));
+                _logger.LogInformation("CooperativeSticky — job partitions revoked: [{Partitions}]",
+                    string.Join(", ", partitions.Select(p => p.Partition.Value)));
+            })
+            .SetPartitionsLostHandler((c, partitions) =>
+            {
+                _logger.LogCritical("Job consumer partitions LOST: [{Partitions}]",
+                    string.Join(", ", partitions.Select(p => p.Partition.Value)));
             })
             .Build();
 
@@ -140,6 +143,16 @@ public class MigrationJobConsumer : IMigrationJobConsumer, IDisposable
                 }
                 catch (ConsumeException ex)
                 {
+                    if (ex.Error.Code == ErrorCode.UnknownTopicOrPart)
+                    {
+                        _logger.LogWarning(
+                            "Job consumer: topic {Topic} not found on broker — waiting 30s before retry. " +
+                            "Ensure Kafka topic provisioning completed at startup.",
+                            _kafkaOptions.MigrationJobsTopic);
+                        await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
                     _logger.LogError(ex, "Error consuming message: {Error}", ex.Error.Reason);
                     _metrics.TrackKafkaMessage("consume", _kafkaOptions.MigrationJobsTopic, success: false);
 

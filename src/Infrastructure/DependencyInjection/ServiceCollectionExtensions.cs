@@ -44,6 +44,11 @@ public static class ServiceCollectionExtensions
     {
         // Configure options
         services.Configure<KafkaOptions>(configuration.GetSection("Kafka"));
+        // Production topology options — validated at startup via IValidateOptions
+        services.AddOptions<KafkaTopologyOptions>()
+            .Bind(configuration.GetSection("KafkaTopology"))
+            .ValidateDataAnnotations()
+            .ValidateOnStart();
         services.Configure<MigrationOptions>(configuration.GetSection("Migration"));
         services.Configure<DataHubOptions>(configuration.GetSection("DataHub"));
         services.Configure<ProductConfig>(configuration.GetSection("ProductConfig"));
@@ -100,6 +105,8 @@ public static class ServiceCollectionExtensions
 
         // Add Observability Services
         services.AddSingleton<IDataDogMetrics, DataDogMetrics>();
+        // OpenTelemetry Kafka metrics (Prometheus export) — additive alongside DataDog
+        services.AddSingleton<IKafkaMetrics, KafkaMetricsCollector>();
         services.AddSingleton<INotFoundEntityCache, NotFoundEntityCache>();
 
         // Section 1: Extraction Services
@@ -135,8 +142,11 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IMigrationJobConsumer, MigrationJobConsumer>();
 
         // Section 2: Messaging Services
-        // Changed from Singleton to Scoped because EntityMessagePublisher now depends on IMigrationRepository (Scoped)
-        services.AddScoped<IMessagePublisher, EntityMessagePublisher>();
+        // EntityMessagePublisher is Singleton: the Kafka producer holds a persistent TCP connection
+        // to the broker — creating one per request scope wastes connections and defeats connection
+        // reuse. IMigrationRepository (Scoped) is injected per-call via IServiceScopeFactory inside
+        // the publisher rather than captured as a constructor dependency.
+        services.AddSingleton<IMessagePublisher, EntityMessagePublisher>();
         services.AddSingleton<IMessageConsumer, EntityMessageConsumer>();
 
         // Section 3: Enrichment Consumer Services

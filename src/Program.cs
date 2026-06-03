@@ -1,6 +1,7 @@
 using Dapper;
 
 using StatsdClient;
+using MCProHistoryMigration.Core.Interfaces;
 using MCProHistoryMigration.EntityEnrichment.Helpers;
 using MCProHistoryMigration.Extraction.TypeHandlers;
 using MCProHistoryMigration.Infrastructure.Configuration;
@@ -141,6 +142,33 @@ using (var scope = app.Services.CreateScope())
     }
 }
 // ===== END DATABASE SCHEMA INITIALIZATION =====
+
+// ===== KAFKA TOPIC PROVISIONING =====
+// Runs in a background task so startup is never blocked by broker latency.
+// Consumers back off 30s on UnknownTopicOrPart so the app stays healthy while
+// this task completes. Topics are created once; subsequent startups are no-ops.
+_ = Task.Run(async () =>
+{
+    // Brief delay to let the app finish starting before making broker connections.
+    await Task.Delay(TimeSpan.FromSeconds(3));
+    using var scope = app.Services.CreateScope();
+    var kafkaAdmin = scope.ServiceProvider.GetRequiredService<IKafkaAdminService>();
+    try
+    {
+        await kafkaAdmin.EnsureTopicsExistAsync();
+        app.Logger.LogInformation("Kafka topic provisioning completed successfully");
+    }
+    catch (Exception ex)
+    {
+        // Common causes: MSK IAM policy missing kafka:CreateTopic, Kafka ACLs deny the client.
+        // Consumers will keep retrying every 30s. Create topics manually if this persists.
+        app.Logger.LogError(ex,
+            "Kafka topic provisioning FAILED — create topics manually if this persists. " +
+            "Error type: {ErrorType}, Message: {Message}",
+            ex.GetType().Name, ex.Message);
+    }
+});
+// ===== END KAFKA TOPIC PROVISIONING =====
 
 // Configure the HTTP request pipeline
 app.UseSwagger();

@@ -22,25 +22,42 @@ public class ConsumerBackgroundService : BackgroundService
     {
         _logger.LogInformation("Consumer background service starting");
 
-        // Wait a bit for the application to fully start
         await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
 
-        try
+        // Restart loop: if the consumer poll loop exits for any reason other than
+        // graceful shutdown (e.g. fatal broker error, unhandled exception), restart it
+        // after a brief backoff rather than leaving the pod alive but idle.
+        // Without this, KEDA sees zero lag (no consumer = no lag measurement) and
+        // never scales — a silent processing dead-zone.
+        var attempt = 0;
+        while (!stoppingToken.IsCancellationRequested)
         {
-            using var scope = _serviceProvider.CreateScope();
-            var consumerOrchestrator = scope.ServiceProvider.GetRequiredService<IConsumerOrchestrator>();
+            try
+            {
+                using var scope = _serviceProvider.CreateScope();
+                var consumerOrchestrator = scope.ServiceProvider.GetRequiredService<IConsumerOrchestrator>();
 
-            _logger.LogInformation("Starting consumer orchestrator");
-            await consumerOrchestrator.StartProcessingAsync(stoppingToken);
-        }
-        catch (OperationCanceledException)
-        {
-            _logger.LogInformation("Consumer background service is stopping due to cancellation");
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Fatal error in consumer background service");
-            throw;
+                attempt++;
+                _logger.LogInformation("Starting consumer orchestrator (attempt {Attempt})", attempt);
+                await consumerOrchestrator.StartProcessingAsync(stoppingToken);
+
+                // If StartProcessingAsync returns without cancellation, the loop exited
+                // unexpectedly — log and restart after a short delay.
+                if (!stoppingToken.IsCancellationRequested)
+                    _logger.LogWarning("Consumer orchestrator exited unexpectedly; restarting in 5s...");
+            }
+            catch (OperationCanceledException)
+            {
+                _logger.LogInformation("Consumer background service is stopping due to cancellation");
+                return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Consumer background service encountered an error; restarting in 5s...");
+            }
+
+            if (!stoppingToken.IsCancellationRequested)
+                await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken).ConfigureAwait(false);
         }
     }
 

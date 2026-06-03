@@ -93,45 +93,65 @@ public class MigrationJobProcessor : IMigrationJobProcessor
                     migrationId, string.Join(", ", skipped));
             }
 
-            // Enforce processing order defined by Migration:EntityPriority in appsettings.
-            // Entities in the priority list are extracted first (in list order); any entity
-            // type not listed is processed afterwards in its original request order.
-            var orderedEntities = supportedEntities
-                .OrderBy(e =>
-                {
-                    var idx = Array.IndexOf(_options.EntityPriority, e);
-                    return idx >= 0 ? idx : _options.EntityPriority.Length;
-                })
+            // Phase groupings match the CLAUDE.md domain invariant:
+            //   Phase 1 — no dependencies; can be extracted in parallel with each other
+            //   Phase 2 — depends on Phase 1 completion
+            //   Phase 3 — depends on Phase 2 completion
+            // Within a single-client migration job the phases still apply even though the
+            // phase coordinator handles cross-client ordering in bulk runs.
+            var phase1 = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                { "Person", "Client", "Event", "Product", "Article", "Engagement", "GLAccount" };
+            var phase2 = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                { "Invoice", "Order", "Membership", "EventRegistration" };
+            // Phase 3 (Payment) depends on Phase 2 — extracted last, alone.
+
+            // Partition the requested entities into phases and preserve priority order within each phase.
+            // Use first-occurrence index only — EntityPriority may contain duplicates in some configs.
+            var priorityIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < _options.EntityPriority.Length; i++)
+            {
+                priorityIndex.TryAdd(_options.EntityPriority[i], i);
+            }
+
+            List<string> GetPhase(HashSet<string> phaseSet) =>
+                supportedEntities
+                    .Where(e => phaseSet.Contains(e))
+                    .OrderBy(e => priorityIndex.TryGetValue(e, out var i) ? i : int.MaxValue)
+                    .ToList();
+
+            var p1Entities = GetPhase(phase1);
+            var p2Entities = GetPhase(phase2);
+            var p3Entities = supportedEntities
+                .Except(phase1, StringComparer.OrdinalIgnoreCase)
+                .Except(phase2, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
             _logger.LogInformation(
-                "Starting extraction for migration {MigrationId} with entities: {Entities} (timeout={Timeout}min)",
-                migrationId, string.Join(", ", orderedEntities), timeoutMinutes);
+                "Starting extraction for migration {MigrationId}: Phase1=[{P1}] Phase2=[{P2}] Phase3=[{P3}] (timeout={Timeout}min)",
+                migrationId,
+                string.Join(", ", p1Entities),
+                string.Join(", ", p2Entities),
+                string.Join(", ", p3Entities),
+                timeoutMinutes);
 
             // Enforce a wall-clock timeout on the whole extraction loop.
-            // Without this, a hung SQL query or slow extractor holds the SemaphoreSlim slot indefinitely.
             using var extractionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             extractionCts.CancelAfter(TimeSpan.FromMinutes(timeoutMinutes));
             var extractionToken = extractionCts.Token;
 
-            // Process each entity type in dependency order
-            foreach (var entityType in orderedEntities)
+            // Run each phase. Within a phase, entities that share no dependencies are
+            // extracted concurrently — the bottleneck was the sequential foreach loop.
+            foreach (var phase in new[] { p1Entities, p2Entities, p3Entities })
             {
+                if (phase.Count == 0) continue;
+
                 if (extractionToken.IsCancellationRequested)
                 {
                     var timedOut = !cancellationToken.IsCancellationRequested;
-                    if (timedOut)
-                    {
-                        _logger.LogError(
-                            "Migration job {MigrationId} extraction timed out after {Timeout}min — marking as Failed",
-                            migrationId, timeoutMinutes);
-                    }
-                    else
-                    {
-                        _logger.LogWarning(
-                            "Migration job {MigrationId} cancelled during processing",
-                            migrationId);
-                    }
+                    _logger.Log(timedOut ? LogLevel.Error : LogLevel.Warning,
+                        "Migration job {MigrationId} {Reason} before phase with [{Entities}]",
+                        migrationId, timedOut ? "timed out" : "was cancelled",
+                        string.Join(", ", phase));
 
                     job.Status = timedOut ? MigrationStatus.Failed : MigrationStatus.Stopped;
                     job.ErrorMessage = timedOut ? $"Extraction timed out after {timeoutMinutes} minutes" : null;
@@ -141,36 +161,39 @@ public class MigrationJobProcessor : IMigrationJobProcessor
                 }
 
                 _logger.LogInformation(
-                    "Extracting {EntityType} for migration {MigrationId}",
-                    entityType, migrationId);
+                    "Extracting phase [{Entities}] in parallel for migration {MigrationId}",
+                    string.Join(", ", phase), migrationId);
 
-                if (_options.UseParallelProcessing)
+                // Run all entities in this phase concurrently. Task.WhenAll surfaces the first
+                // exception; remaining tasks are abandoned (they hold no resources beyond the
+                // extraction API HTTP connection which is pooled and returned on dispose).
+                await Task.WhenAll(phase.Select(async entityType =>
                 {
-                    await _extractionService.ExtractAndBatchParallelByMonthAsync(
-                        migrationId,
-                        jobMessage.ClientId,
-                        entityType,
-                        jobMessage.FilterStartDate,
-                        jobMessage.FilterEndDate,
-                        _options.BatchSize,
-                        _options.MaxConcurrency,
-                        extractionToken);
-                }
-                else
-                {
-                    await _extractionService.ExtractAndBatchAsync(
-                        migrationId,
-                        jobMessage.ClientId,
-                        entityType,
-                        jobMessage.FilterStartDate,
-                        jobMessage.FilterEndDate,
-                        _options.BatchSize,
-                        extractionToken);
-                }
-
-                _logger.LogInformation(
-                    "Completed extraction of {EntityType} for migration {MigrationId}",
-                    entityType, migrationId);
+                    _logger.LogInformation("Extracting {EntityType} for migration {MigrationId}", entityType, migrationId);
+                    try
+                    {
+                        if (_options.UseParallelProcessing)
+                        {
+                            await _extractionService.ExtractAndBatchParallelByMonthAsync(
+                                migrationId, jobMessage.ClientId, entityType,
+                                jobMessage.FilterStartDate, jobMessage.FilterEndDate,
+                                _options.BatchSize, _options.MaxConcurrency, extractionToken);
+                        }
+                        else
+                        {
+                            await _extractionService.ExtractAndBatchAsync(
+                                migrationId, jobMessage.ClientId, entityType,
+                                jobMessage.FilterStartDate, jobMessage.FilterEndDate,
+                                _options.BatchSize, extractionToken);
+                        }
+                        _logger.LogInformation("Completed extraction of {EntityType} for migration {MigrationId}", entityType, migrationId);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Failed extracting {EntityType} for migration {MigrationId}", entityType, migrationId);
+                        throw;
+                    }
+                }));
             }
 
             // Update job status to Completed

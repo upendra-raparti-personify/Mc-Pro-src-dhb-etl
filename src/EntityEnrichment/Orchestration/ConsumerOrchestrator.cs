@@ -113,7 +113,12 @@ public class ConsumerOrchestrator : IConsumerOrchestrator
             // scope so it has an isolated DbContext and processor instance.
             var enrichedEntitiesBag = new ConcurrentBag<EnrichedEntity>();
             var enrichFailedRecordIdsBag = new ConcurrentBag<Guid>();
-            var enrichConcurrency = _migrationOptions.MaxConcurrency > 0 ? Math.Min(10, _migrationOptions.MaxConcurrency) : 5;
+            // Concurrency ceiling: MaxConcurrency per batch × ConcurrentBatchLimit batches per pod.
+            // At 12 pods: 12 × ConcurrentBatchLimit × enrichConcurrency = total concurrent DataHub calls.
+            // Default (MaxConcurrency=10, ConcurrentBatchLimit=3, 12 pods) = 360 concurrent calls.
+            // Cap at 5 per batch to keep the per-pod ceiling at 15 and the cluster ceiling at 180.
+            // Tune Migration:MaxConcurrency in appsettings if DataHub rate limits are hit.
+            var enrichConcurrency = _migrationOptions.MaxConcurrency > 0 ? Math.Min(5, _migrationOptions.MaxConcurrency) : 5;
 
             _logger.LogInformation(
                 "Enriching {RecordCount} records with parallelism={Concurrency}",

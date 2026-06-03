@@ -3,6 +3,7 @@ using Microsoft.Extensions.Options;
 using System.Text.Json;
 using MCProHistoryMigration.Core.Models.Domain;
 using MCProHistoryMigration.Infrastructure.Configuration;
+using MCProHistoryMigration.Infrastructure.Kafka;
 
 namespace MCProHistoryMigration.Extraction.Publisher;
 
@@ -18,28 +19,26 @@ public class MigrationJobPublisher : IMigrationJobPublisher, IDisposable
 {
     private readonly IProducer<string, string> _producer;
     private readonly KafkaOptions _kafkaOptions;
+    private readonly KafkaTopologyOptions _topology;
     private readonly ILogger<MigrationJobPublisher> _logger;
 
     public MigrationJobPublisher(
         IOptions<KafkaOptions> kafkaOptions,
+        IOptions<KafkaTopologyOptions> topology,
         ILogger<MigrationJobPublisher> logger)
     {
         _kafkaOptions = kafkaOptions.Value;
+        _topology = topology.Value;
         _logger = logger;
 
-        var config = new ProducerConfig
-        {
-            BootstrapServers = _kafkaOptions.BootstrapServers,
-            ClientId = _kafkaOptions.ProducerGroupId,
-            Acks = Acks.All,
-            // Idempotence disabled: job dispatch messages don't need exactly-once delivery.
-            // The Migration_Jobs DB table is the source of truth — duplicate jobs are safe
-            // because the processor checks job status before executing. Idempotence caused
-            // PID acquisition races on startup that silently dropped bulk phase jobs.
-            EnableIdempotence = false,
-            MessageSendMaxRetries = 3,
-            RetryBackoffMs = 1000
-        };
+        // Use KafkaConfigFactory for consistent SASL/SSL, compression, and retry settings.
+        // Idempotence is intentionally disabled here: the Migration_Jobs DB table is the
+        // source of truth — duplicate job messages are safe because the processor checks
+        // job status before executing. Idempotence caused PID acquisition races at startup
+        // that silently dropped bulk phase jobs.
+        var config = KafkaConfigFactory.CreateProducerConfig(_topology);
+        config.EnableIdempotence = false;
+        config.ClientId = _kafkaOptions.ProducerGroupId;
 
         _producer = new ProducerBuilder<string, string>(config)
             .SetErrorHandler((_, error) =>
@@ -57,9 +56,13 @@ public class MigrationJobPublisher : IMigrationJobPublisher, IDisposable
         try
         {
             var messageJson = JsonSerializer.Serialize(message);
+            // Deterministic key: routes all jobs for the same client to the same partition.
+            // This preserves relative ordering of Phase 1 → Phase 2 → Phase 3 jobs for a
+            // given client within the jobs topic, matching the batch topic key strategy.
+            var partitionKey = PartitionKeyStrategy.ForJob(message.ClientId);
             var kafkaMessage = new Message<string, string>
             {
-                Key = message.MigrationId.ToString(),
+                Key = partitionKey,
                 Value = messageJson,
                 Headers = new Headers
                 {

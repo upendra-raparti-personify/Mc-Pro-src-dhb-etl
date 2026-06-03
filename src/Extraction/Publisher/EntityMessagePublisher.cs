@@ -7,22 +7,29 @@ using System.Text.Json;
 using MCProHistoryMigration.Core.Interfaces;
 using MCProHistoryMigration.Core.Interfaces.Messaging;
 using MCProHistoryMigration.Core.Interfaces.Repositories;
+using Microsoft.Extensions.DependencyInjection;
 using MCProHistoryMigration.Core.Models.Domain;
 using MCProHistoryMigration.Infrastructure.Configuration;
+using MCProHistoryMigration.Infrastructure.Kafka;
 
 namespace MCProHistoryMigration.Extraction.Publisher;
 
 /// <summary>
-/// Kafka message publisher for migration batches with automatic size-based splitting
+/// Kafka message publisher for migration batches with automatic size-based splitting.
+///
+/// Partition key: "{clientId}:{entityType}" — deterministic routing guarantees all
+/// records for the same client+entity land on one partition (ordering preserved) while
+/// spreading work across partitions (no hotspot). See PartitionKeyStrategy.
 /// </summary>
 public class EntityMessagePublisher : IMessagePublisher, IDisposable
 {
     private readonly KafkaOptions _options;
+    private readonly KafkaTopologyOptions _topology;
     private readonly ILogger<EntityMessagePublisher> _logger;
     private readonly ProducerConfig _producerConfig;
     private readonly IDataDogMetrics _metrics;
     private readonly Lazy<IProducer<string, string>> _producer;
-    private readonly IMigrationRepository _repository;
+    private readonly IServiceScopeFactory _scopeFactory;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -32,25 +39,24 @@ public class EntityMessagePublisher : IMessagePublisher, IDisposable
 
     public EntityMessagePublisher(
         IOptions<KafkaOptions> options,
+        IOptions<KafkaTopologyOptions> topology,
         ILogger<EntityMessagePublisher> logger,
         IDataDogMetrics metrics,
-        IMigrationRepository repository)
+        IServiceScopeFactory scopeFactory)
     {
         _options = options.Value;
+        _topology = topology.Value;
         _logger = logger;
         _metrics = metrics;
-        _repository = repository;
+        // IServiceScopeFactory is used to resolve IMigrationRepository per operation
+        // because EntityMessagePublisher is Singleton while IMigrationRepository is Scoped.
+        // Capturing a Scoped service directly in a Singleton constructor causes a captive
+        // dependency — the scoped instance outlives its intended lifetime.
+        _scopeFactory = scopeFactory;
 
-        _producerConfig = new ProducerConfig
-        {
-            BootstrapServers = _options.BootstrapServers,
-            ClientId = _options.ProducerGroupId,
-            Acks = Acks.All,
-            EnableIdempotence = true,
-            MessageTimeoutMs = 30000,
-            RequestTimeoutMs = 30000,
-            MessageMaxBytes = _options.MessageMaxBytes
-        };
+        _producerConfig = KafkaConfigFactory.CreateProducerConfig(_topology);
+        // ClientId kept from legacy KafkaOptions so existing DataDog tags are unchanged
+        _producerConfig.ClientId = _options.ProducerGroupId;
 
         _producer = new Lazy<IProducer<string, string>>(() =>
         {
@@ -86,8 +92,9 @@ public class EntityMessagePublisher : IMessagePublisher, IDisposable
                 .Build();
 
             _logger.LogInformation(
-                "Kafka producer initialized - Server: {BootstrapServers}, Topic: {Topic}, MaxMessageBytes: {MaxBytes}, Idempotence: {Idempotence}",
-                _options.BootstrapServers, _options.Topic, _producerConfig.MessageMaxBytes, _producerConfig.EnableIdempotence);
+                "Kafka producer initialized - Server: {BootstrapServers}, Topic: {Topic}, MaxMessageBytes: {MaxBytes}, Idempotence: {Idempotence}, Compression: {Compression}",
+                _topology.BootstrapServers, _options.Topic, _producerConfig.MessageMaxBytes,
+                _producerConfig.EnableIdempotence, _producerConfig.CompressionType);
 
             return producer;
         });
@@ -301,8 +308,10 @@ public class EntityMessagePublisher : IMessagePublisher, IDisposable
 
             try
             {
-                await _repository.CreateBatchAsync(validSubBatch, cancellationToken);
-                await _repository.UpdateRecordsAsync(validSubBatch.Records, cancellationToken);
+                using var dbScope = _scopeFactory.CreateScope();
+                var repository = dbScope.ServiceProvider.GetRequiredService<IMigrationRepository>();
+                await repository.CreateBatchAsync(validSubBatch, cancellationToken);
+                await repository.UpdateRecordsAsync(validSubBatch.Records, cancellationToken);
             }
             catch (Exception ex)
             {
@@ -342,7 +351,9 @@ public class EntityMessagePublisher : IMessagePublisher, IDisposable
         {
             originalBatch.Status = RecordStatus.Completed;
             originalBatch.ProcessedAt = DateTime.UtcNow;
-            await _repository.UpdateBatchAsync(originalBatch, cancellationToken);
+            using var finalScope = _scopeFactory.CreateScope();
+            var finalRepository = finalScope.ServiceProvider.GetRequiredService<IMigrationRepository>();
+            await finalRepository.UpdateBatchAsync(originalBatch, cancellationToken);
 
             _logger.LogInformation(
                 "[SPLIT-{CorrelationId}] Updated original batch {BatchId} status to Completed",
@@ -413,16 +424,23 @@ public class EntityMessagePublisher : IMessagePublisher, IDisposable
         try
         {
             var message = JsonSerializer.Serialize(batch, JsonOptions);
+            // Deterministic partition key: routes all records for the same
+            // client+entity to one partition, preserving phase ordering guarantees.
+            var partitionKey = PartitionKeyStrategy.ForBatch(batch);
+            PartitionKeyStrategy.AssertValid(partitionKey);
+
             var kafkaMessage = new Message<string, string>
             {
-                Key = batch.BatchId.ToString(),
+                Key = partitionKey,
                 Value = message,
                 Headers = new Headers
                 {
                     { "migration-id", Encoding.UTF8.GetBytes(batch.MigrationId.ToString()) },
                     { "entity-type", Encoding.UTF8.GetBytes(batch.EntityType) },
                     { "batch-number", Encoding.UTF8.GetBytes(batch.BatchNumber.ToString()) },
-                    { "record-count", Encoding.UTF8.GetBytes(batch.Records.Count.ToString()) }
+                    { "record-count", Encoding.UTF8.GetBytes(batch.Records.Count.ToString()) },
+                    { "batch-id", Encoding.UTF8.GetBytes(batch.BatchId.ToString()) },
+                    { "correlation-id", Encoding.UTF8.GetBytes(Activity.Current?.TraceId.ToString() ?? Guid.NewGuid().ToString("N")) }
                 }
             };
 

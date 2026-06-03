@@ -1,0 +1,297 @@
+##############################################################################
+# MCPro History Migration — Kubernetes Deployment
+#
+# Architecture decisions:
+#   • maxReplicas == PartitionCount (12) — one consumer per partition ceiling
+#   • minReplicas = 2 — at least one backup pod at all times
+#   • PodAntiAffinity preferred — spread across nodes to survive node failure
+#   • PodDisruptionBudget (separate file) — max 1 pod unavailable during drain
+#   • Resources sized for 3 concurrent 250-record enrichment batches per pod:
+#     each batch can generate up to 3 DataHub HTTP calls → ~300ms × 3 = ~900ms
+#     per cycle, p99 with retries ~12s. Memory: 256 MB base + 128 MB per batch slot.
+#   • Liveness probe hits /api/health (lightweight ping)
+#   • Readiness probe hits /api/health/detailed (checks Kafka + MySQL connectivity)
+#   • terminationGracePeriodSeconds = 90 — matches consumer drain timeout (60s) + buffer
+##############################################################################
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcpro-migration
+  namespace: migration
+  labels:
+    app: mcpro-migration
+    component: etl-consumer
+    team: data-platform
+  annotations:
+    deployment.kubernetes.io/revision: "1"
+spec:
+  # KEDA will manage replica count — this is the initial/fallback value
+  replicas: 2
+  selector:
+    matchLabels:
+      app: mcpro-migration
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # With CooperativeSticky assignment, partitions are incrementally reassigned
+      # so we can safely bring up a new pod before the old one is fully gone.
+      maxUnavailable: 1
+      maxSurge: 2
+  template:
+    metadata:
+      labels:
+        app: mcpro-migration
+        component: etl-consumer
+      annotations:
+        # Prometheus scrape annotations — Prometheus Operator will pick these up
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+        # DataDog admission controller — inject the DD agent sidecar
+        admission.datadoghq.com/enabled: "true"
+    spec:
+      serviceAccountName: mcpro-migration-sa
+      terminationGracePeriodSeconds: 90
+
+      # ── Anti-affinity: prefer spreading across nodes ──────────────────────
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: mcpro-migration
+                topologyKey: kubernetes.io/hostname
+        # Prefer not co-locating with Kafka broker pods
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 50
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: kafka
+                topologyKey: kubernetes.io/hostname
+
+      # ── Security context ──────────────────────────────────────────────────
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: mcpro-migration
+          image: 376267276199.dkr.ecr.us-east-1.amazonaws.com/mcpro-migration:latest
+          imagePullPolicy: Always
+
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+
+          # ── Resources ────────────────────────────────────────────────────
+          # Request = guaranteed allocation. Limit = hard cap (OOMKilled if exceeded).
+          # Memory: 256 MB base ASP.NET + 128 MB × 3 concurrent batches = 640 MB.
+          # Limit set to 1 Gi for GC headroom (Gen2 collections on large batch payloads).
+          # CPU: 500m handles 3 concurrent DataHub HTTP calls + JSON serialisation.
+          # Limit 2 CPUs prevents a single pod from monopolising node CPU on burst.
+          resources:
+            requests:
+              memory: "640Mi"
+              cpu: "500m"
+            limits:
+              memory: "1Gi"
+              cpu: "2000m"
+
+          # ── Container security ────────────────────────────────────────────
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+
+          # ── Health probes ─────────────────────────────────────────────────
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+
+          readinessProbe:
+            httpGet:
+              path: /api/health/detailed
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 3
+            successThreshold: 1
+
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 12   # 12 × 5s = 60s startup budget
+
+          # ── Environment variables ─────────────────────────────────────────
+          env:
+            - name: ASPNETCORE_ENVIRONMENT
+              value: "Production"
+            - name: ASPNETCORE_URLS
+              value: "http://+:8080"
+            # Kafka — injected from Secret (see secrets.yaml)
+            - name: KafkaTopology__BootstrapServers
+              valueFrom:
+                secretKeyRef:
+                  name: mcpro-kafka-secret
+                  key: bootstrap-servers
+            - name: KafkaTopology__SaslUsername
+              valueFrom:
+                secretKeyRef:
+                  name: mcpro-kafka-secret
+                  key: sasl-username
+                  optional: true
+            - name: KafkaTopology__SaslPassword
+              valueFrom:
+                secretKeyRef:
+                  name: mcpro-kafka-secret
+                  key: sasl-password
+                  optional: true
+            - name: KafkaTopology__SecurityProtocol
+              valueFrom:
+                secretKeyRef:
+                  name: mcpro-kafka-secret
+                  key: security-protocol
+                  optional: true
+            # Database
+            - name: ConnectionStrings__MigrationDatabase
+              valueFrom:
+                secretKeyRef:
+                  name: mcpro-db-secret
+                  key: connection-string
+            # DataHub OAuth2
+            - name: DataHub__ClientId
+              valueFrom:
+                secretKeyRef:
+                  name: mcpro-datahub-secret
+                  key: client-id
+            - name: DataHub__ClientSecret
+              valueFrom:
+                secretKeyRef:
+                  name: mcpro-datahub-secret
+                  key: client-secret
+            - name: DataHub__BaseUrl
+              valueFrom:
+                configMapKeyRef:
+                  name: mcpro-config
+                  key: datahub-base-url
+            - name: DataHub__TokenUrl
+              valueFrom:
+                configMapKeyRef:
+                  name: mcpro-config
+                  key: datahub-token-url
+            # DataDog
+            - name: DD_AGENT_HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: DD_ENV
+              valueFrom:
+                configMapKeyRef:
+                  name: mcpro-config
+                  key: environment
+            - name: DD_SERVICE
+              value: "dhbhistorypub"
+            - name: DD_VERSION
+              value: "2.0.0"
+            - name: DD_TRACE_SAMPLE_RATE
+              value: "0.1"   # 10% sampling in prod — reduce APM cost
+            # .NET GC tuning — Server GC with 2-heap segments for throughput
+            - name: DOTNET_GCConserve
+              value: "0"
+            - name: DOTNET_GCHeapHardLimit
+              value: "734003200"  # 700 MB — leaves 300 MB headroom below 1 Gi limit
+            - name: DOTNET_GCServer
+              value: "0"         # Workload GC (not Server GC) — better for containers
+            - name: DOTNET_ThreadPool_UnfairSemaphoreSpinLimit
+              value: "0"
+
+          # ── Volume mounts ─────────────────────────────────────────────────
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: app-config
+              mountPath: /app/appsettings.Production.json
+              subPath: appsettings.Production.json
+              readOnly: true
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: app-config
+          configMap:
+            name: mcpro-app-config
+
+      # ── Image pull from ECR ───────────────────────────────────────────────
+      imagePullSecrets:
+        - name: ecr-registry-secret
+
+---
+##############################################################################
+# Service — exposes the HTTP port for health probes and Prometheus scraping
+##############################################################################
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcpro-migration
+  namespace: migration
+  labels:
+    app: mcpro-migration
+spec:
+  type: ClusterIP
+  selector:
+    app: mcpro-migration
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+
+---
+##############################################################################
+# PodDisruptionBudget — at most 1 pod unavailable during voluntary disruptions
+# (node drain, rolling upgrade, KEDA scale-in)
+##############################################################################
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mcpro-migration-pdb
+  namespace: migration
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: mcpro-migration
+
+---
+##############################################################################
+# ServiceAccount — least-privilege identity for the pods
+##############################################################################
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mcpro-migration-sa
+  namespace: migration
+  annotations:
+    # If using AWS IAM Roles for Service Accounts (IRSA):
+    # eks.amazonaws.com/role-arn: arn:aws:iam::376267276199:role/mcpro-migration-role

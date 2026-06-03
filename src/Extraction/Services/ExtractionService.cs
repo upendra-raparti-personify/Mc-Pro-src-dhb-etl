@@ -125,46 +125,61 @@ public class ExtractionService : IExtractionService
         //    }
         //}
 
-        // API page size is capped by SourceApis:MaxPageSize (default 100) to avoid HTTP 400
-        // from the source API's server-side page size limit.  batchSize controls Kafka message
-        // chunking after extraction and is intentionally separate.
+        // API page size is capped by SourceApis:MaxPageSize (default 100) to avoid HTTP 400.
+        // batchSize controls Kafka message chunking and is intentionally separate.
         var apiPageSize = Math.Min(batchSize, _apiMaxPageSize);
 
-        // Fetch all pages by following nextPageUrl links — totalCount comes from page 1 response,
-        // no separate /count API call needed.
-        var (totalCount, allEntities, mdpClientId) = await extractor.ExtractAllPagesAsync<object>(
-            clientId, startDate, endDate, apiPageSize, cancellationToken);
+        // Streaming extraction: get total count first (one API call), then fetch page-by-page
+        // and publish each Kafka batch as soon as a full batchSize of records accumulates.
+        // Previously: ExtractAllPagesAsync fetched ALL pages into one List<object> before any
+        // batch was written — for 50K records this meant 500 MB in-process and enrichment pods
+        // sat idle for the entire extraction window. Now the first batch reaches Kafka after
+        // the first batchSize records are fetched; enrichment starts immediately.
+        var totalCount = await extractor.GetTotalCountAsync(clientId, startDate, endDate, cancellationToken);
 
         _logger.LogInformation("Total {EntityType} records to extract: {Count}", entityName, totalCount);
-
         await _migrationRepository.UpdateMigrationStatistics(migrationId, 0, 0, totalCount, cancellationToken);
         _metrics.TrackRecordsExtracted(entityType, totalCount);
 
-        if (allEntities.Count == 0)
+        if (totalCount == 0)
         {
-            _logger.LogWarning("No records found for {EntityType} in the specified date range. Client {ClientId}. Range {StartDate} - {EndDate}", entityName, clientId, startDate, endDate);
+            _logger.LogWarning("No records found for {EntityType}. Client {ClientId}. Range {StartDate} - {EndDate}", entityName, clientId, startDate, endDate);
             return;
         }
 
-        // Split the full result set into Kafka-sized batches and persist+publish each one
-        var totalBatches = (int)Math.Ceiling((double)allEntities.Count / batchSize);
-        _logger.LogInformation("Will process {TotalBatches} batches for {EntityType}", totalBatches, entityName);
+        var totalApiPages = (int)Math.Ceiling((double)totalCount / apiPageSize);
+        var buffer = new List<object>(batchSize);
+        var batchNumber = 0;
 
-        for (int batchNumber = 1; batchNumber <= totalBatches; batchNumber++)
+        for (int pageNumber = 1; pageNumber <= totalApiPages; pageNumber++)
         {
             if (cancellationToken.IsCancellationRequested)
             {
-                _logger.LogWarning("Extraction cancelled for {EntityType} at batch {BatchNumber}", entityType, batchNumber);
+                _logger.LogWarning("Extraction cancelled for {EntityType} at page {Page}/{Total}", entityType, pageNumber, totalApiPages);
                 break;
             }
 
-            var batchEntities = allEntities
-                .Skip((batchNumber - 1) * batchSize)
-                .Take(batchSize)
-                .ToList();
+            // Fetch one page from the source API
+            var pageItems = await ExtractEntitiesByTypeAsync(
+                entityName, extractor, pageNumber, apiPageSize, clientId, startDate, endDate, cancellationToken);
 
-            await ProcessBatchFromEntitiesAsync(
-                migrationId, clientId, entityName, batchEntities, batchNumber, cancellationToken);
+            buffer.AddRange(pageItems);
+
+            // Publish a Kafka batch whenever the buffer reaches batchSize, or on the last page
+            // when residual records remain. This bounds memory to batchSize records (not totalCount).
+            while (buffer.Count >= batchSize || (pageNumber == totalApiPages && buffer.Count > 0))
+            {
+                var take = Math.Min(batchSize, buffer.Count);
+                var batchEntities = buffer.GetRange(0, take);
+                buffer.RemoveRange(0, take);
+
+                batchNumber++;
+                await ProcessBatchFromEntitiesAsync(
+                    migrationId, clientId, entityName, batchEntities, batchNumber, cancellationToken);
+
+                if (buffer.Count < batchSize && pageNumber < totalApiPages)
+                    break; // Need more pages to fill the next batch
+            }
         }
 
         _logger.LogInformation("Completed extraction for {EntityType} in migration {MigrationId}", entityName, migrationId);

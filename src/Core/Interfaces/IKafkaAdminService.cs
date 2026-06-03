@@ -6,4 +6,5 @@ public interface IKafkaAdminService
 {
     Task<List<KafkaTopicInfo>> GetTopicsWithMessageCountAsync();
     Task PurgeTopicAsync(string topicName);
+    Task EnsureTopicsExistAsync(CancellationToken cancellationToken = default);
 }

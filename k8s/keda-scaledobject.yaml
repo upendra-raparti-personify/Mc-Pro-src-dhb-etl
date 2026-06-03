@@ -1,0 +1,114 @@
+##############################################################################
+# KEDA ScaledObject — lag-based autoscaling for MCPro Migration consumers
+#
+# Scaling logic:
+#   desiredReplicas = ceil(totalLag / lagThreshold)
+#   clamped to [minReplicaCount, maxReplicaCount]
+#
+# Tuning rationale:
+#   • lagThreshold = 500: each pod processes ~250 records/batch × ~3 batches
+#     concurrently = 750 records in flight. 500 lag/pod → scale-out triggers
+#     before a pod's queue is saturated, providing preemptive capacity.
+#   • maxReplicaCount = 12 = PartitionCount: hard ceiling enforced by Kafka
+#     topology. Adding a 13th pod gains nothing — it will receive no partitions.
+#   • minReplicaCount = 2: maintain a warm spare during quiet periods to avoid
+#     cold-start latency when the next migration job arrives.
+#   • cooldownPeriod = 300s: 5-minute stabilisation prevents thrashing where
+#     KEDA adds replicas, lag drops (new consumers catch up), then immediately
+#     removes them before they've absorbed the next wave.
+#   • pollingInterval = 15s: KEDA polls every 15s. Kafka consumer group lag
+#     updates within ~1s of message production, so 15s is a reasonable balance
+#     between responsiveness and API call volume.
+##############################################################################
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: mcpro-migration-scaledobject
+  namespace: migration
+  labels:
+    app: mcpro-migration
+spec:
+  scaleTargetRef:
+    name: mcpro-migration
+    kind: Deployment
+
+  # KEDA takes over HPA ownership — do not also deploy a separate HPA
+  pollingInterval: 15
+  cooldownPeriod: 300
+  minReplicaCount: 2
+  maxReplicaCount: 12   # = PartitionCount — hard ceiling
+
+  # Scale-in stabilisation: avoid removing replicas too aggressively.
+  # 3 minutes of sustained low lag before scaling in.
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 180
+          policies:
+            - type: Pods
+              value: 1
+              periodSeconds: 60   # Remove at most 1 pod per minute on scale-in
+        scaleUp:
+          stabilizationWindowSeconds: 0  # Scale out immediately on lag spike
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 30   # Add at most 2 pods per 30s to avoid thundering herd
+
+  triggers:
+    ##########################################################################
+    # Primary trigger: consumer lag on migration-batches topic
+    # The enrichment consumer is the bottleneck — scale based on its lag.
+    ##########################################################################
+    - type: kafka
+      metadata:
+        bootstrapServers: "REPLACE_WITH_BROKER_ADDRESS:9092"  # literal — KEDA is a cluster controller, not a pod; env vars are unavailable here. Set via CI/CD substitution or kustomize patch.
+        consumerGroup: MCPro-migration-consumer-group
+        topic: MCPro-migration-batches
+        # lagThreshold: scale-out when (totalLag / currentReplicas) > 500
+        lagThreshold: "500"
+        # offsetResetPolicy: if the consumer group has no committed offset yet,
+        # treat all messages as lag (Earliest) rather than ignoring them (Latest)
+        offsetResetPolicy: earliest
+      authenticationRef:
+        name: mcpro-kafka-trigger-auth
+
+    ##########################################################################
+    # Secondary trigger: migration jobs queue
+    # Ensures pods scale out when jobs are queued, even before batches appear.
+    ##########################################################################
+    - type: kafka
+      metadata:
+        bootstrapServers: "REPLACE_WITH_BROKER_ADDRESS:9092"  # literal — KEDA is a cluster controller, not a pod; env vars are unavailable here. Set via CI/CD substitution or kustomize patch.
+        consumerGroup: MCPro-migration-jobs-consumer-group
+        topic: MCPro-migration-jobs
+        lagThreshold: "50"   # Job queue is lower volume — lower threshold
+        offsetResetPolicy: earliest
+      authenticationRef:
+        name: mcpro-kafka-trigger-auth
+
+---
+##############################################################################
+# TriggerAuthentication — Kafka SASL credentials for KEDA
+# Pulled from the same Kubernetes Secret used by the pods
+##############################################################################
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: mcpro-kafka-trigger-auth
+  namespace: migration
+spec:
+  secretTargetRef:
+    - parameter: username
+      name: mcpro-kafka-secret
+      key: sasl-username
+    - parameter: password
+      name: mcpro-kafka-secret
+      key: sasl-password
+    - parameter: sasl
+      name: mcpro-kafka-secret
+      key: sasl-mechanism          # e.g. "scram_sha512"
+    - parameter: tls
+      name: mcpro-kafka-secret
+      key: tls-enabled             # "enable" or "disable"
